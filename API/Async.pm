@@ -57,43 +57,77 @@ sub init {
 	}
 }
 
+my %refreshingArls;
+
 sub refreshArl {
 	my ($userId) = @_;
 
-	my $accounts = $prefs->get("accounts");
-	my $profile = $accounts->{$userId};
+	my $accounts = $prefs->get("accounts") || {};
+	my $profile  = $accounts->{$userId};
 
 	# stop refreshing if we don't have profile anymore
 	return unless $profile && $profile->{arl};
 
-	main::INFOLOG && $log->is_info && $log->info("Refreshing Arl for user $userId");
+	my $oldArl = $profile->{arl};
 	Slim::Utils::Timers::killTimers($userId, \&refreshArl);
-	
+
+	# Évite de lancer plusieurs requêtes user.getArl simultanées pour le même ARL Famille
+	if ($refreshingArls{$oldArl}) {
+		Slim::Utils::Timers::setTimer($userId, time() + 24 * 3600, \&refreshArl, $userId);
+		return;
+	}
+	$refreshingArls{$oldArl} = 1;
+
+	main::INFOLOG && $log->is_info && $log->info("Refreshing Arl for user $userId (and shared family profiles)");
+
 	__PACKAGE__->_ajax( sub {
 		my $result = shift;
-		
+
+		if (!$result || !$result->{results} || !$result->{results}->{checkForm}) {
+			delete $refreshingArls{$oldArl};
+			$log->error("Failed to get session during ARL refresh for user $userId");
+			Slim::Utils::Timers::setTimer($userId, time() + 3600, \&refreshArl, $userId);
+			return;
+		}
+
 		__PACKAGE__->_ajax( sub {
-			my $result = shift;
+			my $arlRes = shift;
+			delete $refreshingArls{$oldArl};
 
-			# stop refreshing if profile has been destroyed meanwhile
-			return unless $profile->{arl};
+			# Relire $accounts au cas où des modifications ont eu lieu pendant la requête
+			my $currentAccounts = $prefs->get('accounts') || {};
+			return unless $currentAccounts->{$userId} && $currentAccounts->{$userId}->{arl};
 
-			if ( $result && $result->{results} ) {
-				$profile->{arl} = $contexts{$userId}->{arl} = $result->{results};
-				$prefs->set('accounts', $accounts);
+			if ( $arlRes && $arlRes->{results} ) {
+				my $newArl = $arlRes->{results};
+				my @updatedUsers;
+
+				# Applique le nouvel ARL à tous les profils Famille qui utilisaient l'ancien
+				foreach my $id (keys %$currentAccounts) {
+					if (($currentAccounts->{$id}->{arl} || '') eq $oldArl) {
+						$currentAccounts->{$id}->{arl} = $newArl;
+						delete $contexts{$id}; # Force une nouvelle session + user.loginMulti au prochain appel
+						push @updatedUsers, $id;
+
+						Slim::Utils::Timers::killTimers($id, \&refreshArl);
+						Slim::Utils::Timers::setTimer($id, time() + 24 * 3600, \&refreshArl, $id);
+					}
+				}
+
+				$prefs->set('accounts', $currentAccounts);
+				main::INFOLOG && $log->is_info && $log->info("Refreshed Arl for family profiles: " . join(', ', @updatedUsers));
+			} else {
+				# En cas d'échec de user.getArl, on reprogramme un essai dans 24h
+				Slim::Utils::Timers::setTimer($userId, time() + 24 * 3600, \&refreshArl, $userId);
 			}
-			
-			# (re)starting refresh timer
-			main::INFOLOG && $log->is_info && $log->info("Refreshed Arl for user $userId");
-			Slim::Utils::Timers::setTimer($userId, time() + 24 * 3600, \&refreshArl, $userId);
 		}, {
-			method => 'user.getArl',
+			method    => 'user.getArl',
 			api_token => $result->{results}->{checkForm},
-			_cookies => { sid => $result->{results}->{SESSION_ID} },
-		} );	
+			_cookies  => { sid => $result->{results}->{SESSION_ID} },
+		} );
 	}, {
-		method => 'deezer.getUserData',
-		_cookies => { arl => $profile->{arl} },
+		method   => 'deezer.getUserData',
+		_cookies => { arl => $oldArl },
 	} );
 }
 	
